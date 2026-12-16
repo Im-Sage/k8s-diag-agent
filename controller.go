@@ -14,6 +14,7 @@ import (
 )
 
 type Controller struct {
+	client  kubernetes.Interface
 	indexer cache.Indexer
 	queue   workqueue.TypedRateLimitingInterface[string]
 }
@@ -34,6 +35,7 @@ func runController(
 	informer := factory.Core().V1().Pods().Informer()
 
 	c := &Controller{
+		client: client,
 		// Controller和Worker负责使用缓存，Informer负责写入和更新缓存
 		indexer: informer.GetIndexer(),
 		queue: workqueue.NewTypedRateLimitingQueue(
@@ -198,7 +200,7 @@ func (c *Controller) syncPod(
 		return fmt.Errorf("unexpected cached object: %T", obj)
 	}
 	// 检查 Pod 的运行状态，获取异常原因
-	reason := abnormalReason(pod)
+	reason, container := abnormalReason(pod)
 	if reason == "" {
 		return nil
 	}
@@ -208,23 +210,25 @@ func (c *Controller) syncPod(
 		"uid", string(pod.UID),
 		"phase", string(pod.Status.Phase),
 		"reason", reason,
+		"container", container,
 	)
 
-	// 异常检测完成，本次任务处理成功
-	return nil
+	// 采集 Pod 状态、Events 和 Logs。
+	c.collectEvidence(ctx, pod, container)
+	return ctx.Err()
 }
 
 // abnormalReason 检查 Pod 及其 Init 容器和普通容器的运行状态，
 // 识别容器启动失败、异常退出、OOMKilled、调度失败等异常。
 // 返回第一个匹配到的异常原因，未检测到异常时返回空字符串。
-func abnormalReason(pod *corev1.Pod) string {
+func abnormalReason(pod *corev1.Pod) (reason, container string) {
 	// 正在被正常删掉的 Pod 不算故障，直接返回 "" 跳过
 	if pod.DeletionTimestamp != nil {
-		return ""
+		return "", ""
 	}
 	// 跳过已经成功执行完成的 Pod，例如正常结束的 Job
 	if pod.Status.Phase == corev1.PodSucceeded {
-		return ""
+		return "", ""
 	}
 	// 依次遍历 Init 容器和普通容器
 	// 将 Init 容器和普通容器的状态分组，统一进行异常检查
@@ -246,14 +250,14 @@ func abnormalReason(pod *corev1.Pod) string {
 					"RunContainerError",
 					"InvalidImageName":
 
-					return status.Name + ": " + waiting.Reason
+					return status.Name + ": " + waiting.Reason, status.Name
 				}
 			}
 			// 2. 检查容器当前的终止状态
 			if terminated := status.State.Terminated; terminated != nil {
 				// 检查容器是否因内存不足被终止
 				if terminated.Reason == "OOMKilled" {
-					return status.Name + ": OOMKilled"
+					return status.Name + ": OOMKilled", status.Name
 				}
 				// 检查容器是否以非零退出码结束
 				if terminated.ExitCode != 0 {
@@ -262,14 +266,14 @@ func abnormalReason(pod *corev1.Pod) string {
 						status.Name,
 						terminated.Reason,
 						terminated.ExitCode,
-					)
+					), status.Name
 				}
 			}
 			// 3. 检查容器上一次的终止状态
 			// 识别上一次因 OOMKilled 退出且当前仍未就绪的容器
 			if last := status.LastTerminationState.Terminated; last != nil {
 				if last.Reason == "OOMKilled" && !status.Ready {
-					return status.Name + ": OOMKilled"
+					return status.Name + ": OOMKilled", status.Name
 				}
 			}
 		}
@@ -280,16 +284,16 @@ func abnormalReason(pod *corev1.Pod) string {
 		if condition.Type == corev1.PodScheduled &&
 			condition.Status == corev1.ConditionFalse &&
 			condition.Reason == "Unschedulable" {
-			return "Unschedulable"
+			return "Unschedulable", ""
 		}
 	}
 	// 5. 检查 Pod 整体运行阶段，兜底处理其他 Pod 失败情况
 	if pod.Status.Phase == corev1.PodFailed {
 		if pod.Status.Reason != "" {
-			return pod.Status.Reason
+			return pod.Status.Reason, ""
 		}
-		return "PodFailed"
+		return "PodFailed", ""
 	}
 	// 未匹配到上述异常，跳过本次告警
-	return ""
+	return "", ""
 }
