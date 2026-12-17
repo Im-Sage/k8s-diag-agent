@@ -14,6 +14,7 @@ import (
 )
 
 type Controller struct {
+	llm     *llmClient
 	client  kubernetes.Interface
 	indexer cache.Indexer
 	queue   workqueue.TypedRateLimitingInterface[string]
@@ -25,6 +26,22 @@ func runController(
 	namespace string,
 	workers int,
 ) error {
+	// 启动llm
+	llm, err := loadLLM()
+
+	if err != nil {
+		return err
+	}
+
+	if llm != nil {
+		slog.Info("tool calling enabled",
+			"model", llm.model,
+			"timeout", diagnosisTimeout,
+		)
+	} else {
+		slog.Info("tool calling disabled, using evidence collector only")
+	}
+
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		client,
 		0,
@@ -35,6 +52,7 @@ func runController(
 	informer := factory.Core().V1().Pods().Informer()
 
 	c := &Controller{
+		llm:    llm,
 		client: client,
 		// Controller和Worker负责使用缓存，Informer负责写入和更新缓存
 		indexer: informer.GetIndexer(),
@@ -213,9 +231,42 @@ func (c *Controller) syncPod(
 		"container", container,
 	)
 
-	// 采集 Pod 状态、Events 和 Logs。
-	c.collectEvidence(ctx, pod, container)
-	return ctx.Err()
+	// 未启用大模型时，继续使用Day2采集信息
+	if c.llm == nil {
+		// 采集 Pod 状态、Events 和 Logs。
+		c.collectEvidence(ctx, pod, container)
+		return ctx.Err()
+	}
+
+	// 启用大模型后，由模型按需调用采集工具
+	d, err := c.diagnose(ctx, pod, container, reason)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if err != nil {
+		slog.Error("diagnosis failed",
+			"worker", workerID,
+			"key", key,
+			"uid", pod.UID,
+			"error", err,
+		)
+
+		// 当前 Workqueue 尚未设置最大重试次数。
+		// 模型调用失败暂不主动触发队列重试。
+		return nil
+	}
+
+	slog.Info("diagnosis complete",
+		"worker", workerID,
+		"key", key,
+		"uid", pod.UID,
+		"root_cause", d.RootCause,
+		"evidence", d.Evidence,
+		"next_check", d.NextCheck,
+	)
+
+	return nil
 }
 
 // abnormalReason 检查 Pod 及其 Init 容器和普通容器的运行状态，

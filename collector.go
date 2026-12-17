@@ -258,6 +258,9 @@ func (c *Controller) podLogs(
 	*/
 
 	request := c.client.CoreV1().
+		// 这里只能只能按namespace和pod.Name查询，不支持UID过渡。
+		// 如果诊断期间(途中)，已跳过拦截阶段，原Pod被删除，新建了同名的Pod，Name相同，UID不同。拉出来的日志其实是新pod的日志，summary和event依然是老pod的信息。
+		// 这些信息交给大模型将导致大模型误判
 		Pods(pod.Namespace).
 		GetLogs(pod.Name, &corev1.PodLogOptions{
 			// 相当于kubectl logs命令的参数
@@ -301,6 +304,21 @@ func (c *Controller) podLogs(
 		if readErr != nil {
 			return "", fmt.Errorf("read container logs: %w", readErr)
 		}
+	}
+
+	current, err := c.client.CoreV1().Pods(pod.Namespace).
+		Get(ctx, pod.Name, metav1.GetOptions{})
+
+	if err != nil {
+		return "", fmt.Errorf(
+			"verify pod identity: %w", err,
+		)
+	}
+
+	if current.UID != pod.UID {
+		return "", fmt.Errorf(
+			"pod UID changed during log collection",
+		)
 	}
 
 	if truncated {
