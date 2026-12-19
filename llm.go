@@ -166,8 +166,9 @@ func (l *llmClient) chat(
 	round int,
 ) (message, error) {
 	payload := map[string]any{
-		"model":    l.model,
-		"messages": history,
+		"model":           l.model,
+		"messages":        history,
+		"enable_thinking": false,
 	}
 
 	// 前三轮允许调用工具，超过三轮将不加tool，迫使模型停止调用工具，直接给出最终JSON结论
