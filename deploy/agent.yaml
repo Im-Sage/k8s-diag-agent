@@ -1,0 +1,123 @@
+# 为Pod提供身份，我是谁？ Pod的账号
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8s-diag-agent
+  namespace: cloudtask-dev
+
+# 默认允许自动挂载服务账号凭证
+automountServiceAccountToken: true
+
+# 定义允许执行的操作， 可以做什么？
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k8s-diag-agent
+  namespace: cloudtask-dev
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+
+
+# 将role授予服务账号， 谁将拥有这些权限
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-diag-agent
+  namespace: cloudtask-dev
+subjects:   # 授权给谁
+  - kind: ServiceAccount
+    name: k8s-diag-agent
+    namespace: cloudtask-dev
+roleRef:  # 授予什么权限
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k8s-diag-agent
+
+
+# 创建并管理运行Agent的Pod， 程序怎么运行
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-diag-agent
+  namespace: cloudtask-dev
+  labels:
+    app: k8s-diag-agent
+spec:
+  replicas: 1
+
+  strategy:
+    type: Recreate
+
+  selector:
+    matchLabels:
+      app: k8s-diag-agent
+
+  template:
+    metadata:
+      labels:
+        app: k8s-diag-agent
+
+    spec:
+      # 创建出来的Pod使用自己定义的ServiceAccount
+      serviceAccountName: k8s-diag-agent
+
+      automountServiceAccountToken: true
+
+      terminationGracePeriodSeconds: 60
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: agent
+
+          image: k8s-diag-agent:day5
+          imagePullPolicy: IfNotPresent
+
+          args:
+            - "-in-cluster=true"
+            - "-namespace=$(POD_NAMESPACE)"
+            - "-workers=3"
+
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+
+          envFrom:
+            - secretRef:
+                name: k8s-diag-agent-llm
+                optional: true
+
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL

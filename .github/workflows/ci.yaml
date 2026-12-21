@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+    test-and-build:
+        name: Test and Build
+        runs-on: ubuntu-latest
+
+        timeout-minutes: 20
+
+        steps:
+            # 将本次push或者PR的代码拉进GitHub Runner工作目录
+            - name: Checkout repository
+              uses: actions/checkout@v6
+
+            - name: Set up Go
+              uses: actions/setup-go@v6
+              with:
+                go-version: "1.25.x"
+                cache: true
+            
+            - name: Download dependencies
+              run: go mod download
+
+            - name: Verify dependencies
+              run: go mod verify
+
+            - name: Check module files
+              run: go mod tidy -diff
+
+            - name: Check formatting
+              run: |
+                files=$(gofmt -l .)
+                if [ -n "$files" ]; then
+                    echo "$files"
+                    exit 1
+                fi
+
+            - name: Run go vet
+              run: go vet ./...
+
+            - name: Run tests with race detector
+              run: go test -race -count=1 -v ./...
+
+              # 验证二进制可正常编译
+            - name: Build Go binary
+              run: go build -trimpath -o /tmp/k8s-diag-agent .
+            
+            - name: Build Docker image
+              run: docker build -t k8s-diag-agent:ci .
+
+            - name: Verify non-root image
+              run: |
+                user=$(docker image inspect k8s-diag-agent:ci --format '{{.Config.User}}')
+                test "$user" = "65532:65532"
