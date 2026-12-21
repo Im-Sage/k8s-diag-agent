@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -26,6 +27,11 @@ func main() {
 	workers := flag.Int(
 		"workers", 3, "number of diagnostic workers",
 	)
+
+	inCluster := flag.Bool(
+		"in-cluster", false, "use service account credentials",
+	)
+
 	flag.Parse()
 
 	logger := slog.New(
@@ -38,19 +44,31 @@ func main() {
 		os.Exit(1)
 	}
 
-	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	loadingRules.ExplicitPath = *kubeconfig
+	if *inCluster && (*kubeconfig != "" || *kubeContext != "") {
+		slog.Error("in-cluster cannot be combined with kubeconfig or context")
+		os.Exit(1)
+	}
 
-	// config用来保存连接信息
-	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-		loadingRules,
-		&clientcmd.ConfigOverrides{
-			CurrentContext: *kubeContext,
-		},
-	).ClientConfig()
+	var config *rest.Config
+	var err error
+
+	if *inCluster {
+		config, err = rest.InClusterConfig()
+	} else {
+		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+		loadingRules.ExplicitPath = *kubeconfig
+
+		// config用来保存连接信息
+		config, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+			loadingRules,
+			&clientcmd.ConfigOverrides{
+				CurrentContext: *kubeContext,
+			},
+		).ClientConfig()
+	}
 
 	if err != nil {
-		slog.Error("load kubeconfig failed", "error", err)
+		slog.Error("load kubernetes config failed", "error", err)
 		os.Exit(1)
 	}
 
@@ -71,6 +89,7 @@ func main() {
 	slog.Info("controller starting",
 		"namespace", *namespace,
 		"workers", *workers,
+		"in_cluster", *inCluster,
 	)
 
 	if err := runController(

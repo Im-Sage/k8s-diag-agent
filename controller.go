@@ -109,7 +109,7 @@ func runController(
 	}
 
 	factory := informers.NewSharedInformerFactoryWithOptions(
-		client,
+		client, // 这里的client就是ClientSet
 		0,
 		informers.WithNamespace(namespace), // 负责监听的命名空间范围
 	)
@@ -217,6 +217,16 @@ func runController(
 // 墓碑对象（Tombstone）是指资源已经被删除，但 Informer 没有收到正常删除事件时，用来传递删除信息的特殊对象。
 func (c *Controller) enqueue(obj interface{}) {
 	// key, err := cache.MetaNamespaceKeyFunc(obj)
+
+	// 内部源码
+	/**
+		// 判断obj是不是DeletedFinalStateUnknown类型
+		if d, ok := obj.(DeletedFinalStateUnknown); ok {
+	    return d.Key, nil
+	}
+		ok == true：就是墓碑对象，直接拿 d.Key；
+		其内部
+	*/
 	key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
 	if err != nil {
 		slog.Error("generate pod key failed", "error", err)
@@ -430,7 +440,7 @@ func (c *Controller) syncPod(
 		slog.Error("read pod cache failed", "key", key, "error", err)
 		return
 	}
-	// Pod 可能在任务排队期间已被删除，缓存中已无该pod
+	// Pod 可能在任务排队期间已被删除，缓存中已无该pod。  如果是墓碑对象的key，则indexer中是不存在该obj的，在state中删除
 	if !exists {
 		c.clearState(key)
 		return
@@ -465,19 +475,25 @@ func (c *Controller) syncPod(
 
 	// 检查 Pod 的运行状态，获取异常原因
 	reason, container, group := abnormalReason(pod)
+	// 对比故障掌纹，命中冷却期则跳过
+	current := fault{
+		uid:       pod.UID,
+		container: container,
+		group:     group,
+	}
+
+	// 提前唤醒不会剩余退避时间，不增加失败次数
+	if previous.mode == "retry" && now.Before(previous.until) &&
+		(reason == "" || previous.fault == current) {
+		c.queue.AddAfter(key, time.Until(previous.until))
+	}
+
 	if reason == "" {
 		// 冷却未结束时暂不清理（防止短暂恢复又崩穿透冷却）；到期后再清。
 		if previous.mode != "" && !now.Before(previous.until) {
 			c.clearState(key) // 清理之前的故障记录
 		}
 		return
-	}
-
-	// 对比故障掌纹，命中冷却期则跳过
-	current := fault{
-		uid:       pod.UID,
-		container: container,
-		group:     group,
 	}
 
 	if previous.fault == current && now.Before(previous.until) {
@@ -508,6 +524,7 @@ func (c *Controller) syncPod(
 		"reason", reason,
 		"container", container,
 		"group", group,
+		"attempt", c.queue.NumRequeues(key)+1,
 	)
 
 	// 未启用大模型时，继续使用Day2采集信息
