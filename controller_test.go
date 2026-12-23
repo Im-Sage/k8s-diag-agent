@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -357,4 +359,81 @@ func TestRetryEarlyWakeup(t *testing.T) {
 			t.Fatal("expected evidence collection after retry deadline")
 		}
 	})
+}
+
+// TestPodSummaryOwner 验证摘要仅读取缓存对象中的直接 Controller OwnerReference。
+func TestPodSummaryOwner(t *testing.T) {
+	isCtrl := func(b bool) *bool { return &b }
+
+	tests := []struct {
+		name      string
+		owners    []metav1.OwnerReference
+		wantKind  string
+		wantName  string
+		forbidden string
+	}{
+		{
+			name: "job controller",
+			owners: []metav1.OwnerReference{
+				{Kind: "Job", Name: "cloudtask-api-day6-27f91c5d", Controller: isCtrl(true)},
+			},
+			wantKind: "Job",
+			wantName: "cloudtask-api-day6-27f91c5d",
+		},
+		{
+			name: "replicaset controller",
+			owners: []metav1.OwnerReference{
+				{Kind: "ReplicaSet", Name: "cloudtask-api-7f8c9d", Controller: isCtrl(true)},
+			},
+			wantKind:  "ReplicaSet",
+			wantName:  "cloudtask-api-7f8c9d",
+			forbidden: "Deployment",
+		},
+		{
+			name:     "standalone pod",
+			owners:   nil,
+			wantKind: "none",
+			wantName: "none",
+		},
+		{
+			name: "non-controller owner",
+			owners: []metav1.OwnerReference{
+				{Kind: "Job", Name: "non-ctrl-job", Controller: isCtrl(false)},
+				{Kind: "ReplicaSet", Name: "nil-ctrl-rs"},
+			},
+			wantKind:  "none",
+			wantName:  "none",
+			forbidden: "non-ctrl-job",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "cloudtask-dev",
+					Name:            "cloudtask-api-day6-27f91c5d-95z5x",
+					UID:             "uid-owner-test",
+					OwnerReferences: tt.owners,
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			snapshot := pod.DeepCopy()
+
+			summary := podSummary(pod)
+
+			if !reflect.DeepEqual(pod, snapshot) {
+				t.Fatal("podSummary mutated cached pod object")
+			}
+			if !strings.Contains(summary, "controllerKind="+tt.wantKind+"\n") {
+				t.Fatalf("missing controllerKind=%s in summary:\n%s", tt.wantKind, summary)
+			}
+			if !strings.Contains(summary, "controllerName="+tt.wantName+"\n") {
+				t.Fatalf("missing controllerName=%s in summary:\n%s", tt.wantName, summary)
+			}
+			if tt.forbidden != "" && strings.Contains(summary, tt.forbidden) {
+				t.Fatalf("unexpected %q in summary:\n%s", tt.forbidden, summary)
+			}
+		})
+	}
 }
